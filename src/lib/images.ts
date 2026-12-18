@@ -13,7 +13,7 @@ export function extractImageRefs(content: string): string[] {
   while ((match = pattern.exec(content))) {
     refs.push(match[1]);
   }
-  return refs;
+  return [...new Set(refs)];
 }
 
 export async function resolveImageSrc(ref: string): Promise<string> {
@@ -39,8 +39,8 @@ export async function saveImageFile(file: File | Blob): Promise<string> {
   });
 }
 
-export async function purgeUnusedImages(used: string[]): Promise<number> {
-  return invoke<number>("purge_unused_images", { used });
+export async function purgeUnusedImages(used: string[], candidates?: string[]): Promise<number> {
+  return invoke<number>("purge_unused_images", { used, candidates });
 }
 
 export function imageMarkdown(path: string) {

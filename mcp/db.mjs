@@ -80,50 +80,25 @@ export function searchPublicNotes(db, query = "", tag = "", limit = 20) {
   if (!keyword && !tagName) {
     return listRecentPublicNotes(db, 7, safeLimit);
   }
-  if (keyword && tagName) {
-    const like = `%${escapeLike(keyword)}%`;
-    const tagLike = `%${escapeLike(tagName)}%`;
-    return db
-      .prepare(
-        `SELECT id, content, created_at, pinned, tags
-         FROM notes
-         WHERE ${PUBLIC_WHERE}
-           AND (content LIKE ? ESCAPE '\\' OR tags LIKE ? ESCAPE '\\')
-           AND tags LIKE ? ESCAPE '\\'
-         ORDER BY pinned DESC, created_at DESC
-         LIMIT ?`
-      )
-      .all(like, like, tagLike, safeLimit)
-      .filter((row) => hasTag(row.tags, tagName))
-      .map(mapPublicNote);
-  }
+  const conditions = [PUBLIC_WHERE];
+  const params = [];
   if (keyword) {
-    const like = `%${escapeLike(keyword)}%`;
-    return db
-      .prepare(
-        `SELECT id, content, created_at, pinned, tags
-         FROM notes
-         WHERE ${PUBLIC_WHERE}
-           AND (content LIKE ? ESCAPE '\\' OR tags LIKE ? ESCAPE '\\')
-         ORDER BY pinned DESC, created_at DESC
-         LIMIT ?`
-      )
-      .all(like, like, safeLimit)
-      .map(mapPublicNote);
+    const pattern = `%${escapeLike(keyword)}%`;
+    conditions.push(`(content LIKE ? ESCAPE '\\' OR tags LIKE ? ESCAPE '\\')`);
+    params.push(pattern, pattern);
   }
-  const tagLike = `%${escapeLike(tagName)}%`;
-  return db
-    .prepare(
-      `SELECT id, content, created_at, pinned, tags
-       FROM notes
-       WHERE ${PUBLIC_WHERE}
-         AND tags LIKE ? ESCAPE '\\'
-       ORDER BY pinned DESC, created_at DESC
-       LIMIT ?`
-    )
-    .all(tagLike, safeLimit)
-    .filter((row) => hasTag(row.tags, tagName))
-    .map(mapPublicNote);
+  if (tagName) {
+    conditions.push(`EXISTS (
+      SELECT 1 FROM json_each(CASE WHEN json_valid(notes.tags) THEN notes.tags ELSE '[]' END)
+      WHERE type = 'text' AND value = ? COLLATE NOCASE
+    )`);
+    params.push(tagName);
+  }
+  return db.prepare(
+    `SELECT id, content, created_at, pinned, tags FROM notes
+     WHERE ${conditions.join(" AND ")}
+     ORDER BY pinned DESC, created_at DESC, id DESC LIMIT ?`
+  ).all(...params, safeLimit).map(mapPublicNote);
 }
 
 function mapPublicNote(row) {
@@ -147,10 +122,6 @@ function parseTags(raw) {
   } catch {
     return [];
   }
-}
-
-function hasTag(raw, tag) {
-  return parseTags(raw).some((item) => item.toLowerCase() === tag.toLowerCase());
 }
 
 function escapeLike(value) {

@@ -38,6 +38,7 @@ export function TagInput({
   };
 
   const onKeyDown = (event: KeyboardEvent<HTMLInputElement>) => {
+    if (event.nativeEvent.isComposing || event.keyCode === 229) return;
     if (event.key === "Enter" || event.key === "," || event.key === "，") {
       event.preventDefault();
       event.stopPropagation();

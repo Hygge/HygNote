@@ -19,21 +19,17 @@ export function TitleBar({
   settingsOpen = false,
 }: TitleBarProps) {
   const [maximized, setMaximized] = useState(false);
-  const win = getCurrentWindow();
+  const [win] = useState(getCurrentWindow);
 
   useEffect(() => {
-    let unlisten: (() => void) | undefined;
     win.isMaximized().then(setMaximized).catch(() => undefined);
-    win
+    const unlisten = win
       .onResized(() => {
         win.isMaximized().then(setMaximized).catch(() => undefined);
       })
-      .then((fn) => {
-        unlisten = fn;
-      })
       .catch(() => undefined);
     return () => {
-      unlisten?.();
+      void unlisten.then((fn) => fn?.());
     };
   }, [win]);
 

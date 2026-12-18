@@ -6,12 +6,8 @@ import {
   prefixLines,
   wrapSelection,
 } from "../lib/markdown";
-import {
-  extractImageRefs,
-  imageMarkdown,
-  resolveImageSrc,
-  saveImageFile,
-} from "../lib/images";
+import { imageMarkdown, saveImageFile } from "../lib/images";
+import { useNoteImages } from "../hooks/useNoteImages";
 import "./NoteEditor.css";
 import "./ImagePreview.css";
 
@@ -22,6 +18,7 @@ type NoteEditorProps = {
   disabled?: boolean;
   autoFocus?: boolean;
   onSubmit?: () => void;
+  onBusyChange: (busy: boolean) => void;
   onEscape?: () => void;
   submitHint?: string;
 };
@@ -33,25 +30,15 @@ export function NoteEditor({
   disabled,
   autoFocus,
   onSubmit,
+  onBusyChange,
   onEscape,
   submitHint,
 }: NoteEditorProps) {
   const ref = useRef<HTMLTextAreaElement>(null);
-  const [images, setImages] = useState<Record<string, string>>({});
+  const { refs, images } = useNoteImages(value);
   const [preview, setPreview] = useState("");
-  const refs = extractImageRefs(value);
-
-  useEffect(() => {
-    let cancelled = false;
-    Promise.all(
-      refs.map(async (item) => [item, await resolveImageSrc(item)] as const)
-    ).then((entries) => {
-      if (!cancelled) setImages(Object.fromEntries(entries));
-    });
-    return () => {
-      cancelled = true;
-    };
-  }, [value]);
+  const pending = useRef(0);
+  const [imageError, setImageError] = useState("");
 
   useEffect(() => {
     if (!preview) return;
@@ -100,13 +87,30 @@ export function NoteEditor({
   };
 
   const insertImage = async (file: File | Blob) => {
-    const path = await saveImageFile(file);
-    const { start } = currentRange();
-    const md = `\n${imageMarkdown(path)}\n`;
-    apply(insertAtCursor(value, start, md));
+    const el = ref.current;
+    if (!el) return;
+    pending.current++;
+    onBusyChange(true);
+    setImageError("");
+    try {
+      const path = await saveImageFile(file);
+      if (ref.current !== el) return;
+      // Read the live draft after compression. Another paste can finish in the same turn.
+      const next = insertAtCursor(el.value, el.selectionStart, `\n${imageMarkdown(path)}\n`);
+      el.value = next.value;
+      el.setSelectionRange(next.cursor, next.cursor);
+      onChange(next.value);
+      if (document.activeElement === document.body || document.activeElement === el) el.focus();
+    } catch {
+      if (ref.current === el) setImageError("图片保存失败，请重新插入。");
+    } finally {
+      pending.current--;
+      if (ref.current === el && !pending.current) onBusyChange(false);
+    }
   };
 
   const onKeyDown = (event: KeyboardEvent<HTMLTextAreaElement>) => {
+    if (event.nativeEvent.isComposing || event.keyCode === 229) return;
     if (event.key === "Escape") {
       if (preview) {
         event.preventDefault();
@@ -123,7 +127,7 @@ export function NoteEditor({
     }
     if (event.key === "Enter" && (event.ctrlKey || event.metaKey)) {
       event.preventDefault();
-      onSubmit?.();
+      if (!pending.current) onSubmit?.();
       return;
     }
     if (event.key === "Enter" && !event.shiftKey) {
@@ -169,8 +173,9 @@ export function NoteEditor({
             }}
           />
         </label>
-        <span className="note-hint">{submitHint}</span>
+        <span className="note-hint">{pending.current ? "正在保存图片…" : submitHint}</span>
       </div>
+      {imageError && <span className="note-error" role="alert">{imageError}</span>}
       <textarea
         ref={ref}
         className="note-editor"

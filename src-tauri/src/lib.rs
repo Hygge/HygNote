@@ -1,6 +1,6 @@
 mod data_dir;
 
-use std::fs;
+use std::{collections::HashSet, fs, sync::Mutex};
 use tauri::{Manager, WebviewUrl, WebviewWindowBuilder};
 use tauri_plugin_sql::{Migration, MigrationKind};
 
@@ -78,38 +78,74 @@ fn image_filename(value: &str) -> Option<String> {
         .map(|name| name.to_string())
 }
 
+// Both windows may hold unsaved references, including to a previously saved hash.
+#[derive(Default)]
+struct SessionImages(Mutex<HashSet<String>>);
+
 #[tauri::command]
-fn save_note_image(filename: String, data: Vec<u8>) -> Result<String, String> {
+fn save_note_image(
+    filename: String,
+    data: Vec<u8>,
+    session: tauri::State<'_, SessionImages>,
+) -> Result<String, String> {
     if filename.contains("..") || filename.contains('/') || filename.contains('\\') {
         return Err("invalid filename".into());
     }
     let dir = image_dir()?;
     fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     let path = dir.join(&filename);
+    let mut protected = session.0.lock().map_err(|e| e.to_string())?;
     if !path.exists() {
         fs::write(&path, data).map_err(|e| e.to_string())?;
     }
+    protected.insert(filename.clone());
     Ok(format!("images/{filename}"))
 }
 
 #[tauri::command]
-fn purge_unused_images(used: Vec<String>) -> Result<u32, String> {
+fn purge_unused_images(
+    used: Vec<String>,
+    candidates: Option<Vec<String>>,
+    session: tauri::State<'_, SessionImages>,
+) -> Result<u32, String> {
     let dir = image_dir()?;
     if !dir.exists() {
         return Ok(0);
     }
-    let keep: std::collections::HashSet<String> = used
+    let protected = session.0.lock().map_err(|e| e.to_string())?;
+    purge_files(&dir, used, candidates, &protected).map_err(|e| e.to_string())
+}
+
+fn purge_files(
+    dir: &std::path::Path,
+    used: Vec<String>,
+    candidates: Option<Vec<String>>,
+    protected: &HashSet<String>,
+) -> std::io::Result<u32> {
+    let keep: HashSet<String> = used
         .iter()
         .filter_map(|item| image_filename(item))
+        .map(|name| name.to_ascii_lowercase())
         .collect();
+    let names = match candidates {
+        Some(names) => names,
+        None => fs::read_dir(dir)?
+            .map(|entry| entry.map(|e| e.file_name().to_string_lossy().into_owned()))
+            .collect::<Result<Vec<_>, _>>()?,
+    };
     let mut removed = 0;
-    for entry in fs::read_dir(&dir).map_err(|e| e.to_string())? {
-        let entry = entry.map_err(|e| e.to_string())?;
-        let name = entry.file_name().to_string_lossy().to_string();
-        if keep.contains(&name) {
+    for name in names {
+        let Some(hash) = name.strip_suffix(".jpg") else {
+            continue;
+        };
+        if hash.len() != 64
+            || !hash.bytes().all(|b| b.is_ascii_hexdigit())
+            || keep.contains(&name.to_ascii_lowercase())
+            || protected.contains(&name)
+        {
             continue;
         }
-        if fs::remove_file(entry.path()).is_ok() {
+        if fs::remove_file(dir.join(name)).is_ok() {
             removed += 1;
         }
     }
@@ -149,6 +185,7 @@ pub fn run() {
     ];
 
     tauri::Builder::default()
+        .manage(SessionImages::default())
         .plugin(
             tauri_plugin_sql::Builder::default()
                 .add_migrations(&db_url, migrations)
@@ -204,4 +241,46 @@ pub fn run() {
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cleanup_respects_drafts_references_and_candidate_scope() {
+        let dir = std::env::temp_dir().join(format!(
+            "hygnote-gc-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir(&dir).unwrap();
+        let image = |c: &str| format!("{}.jpg", c.repeat(64));
+        let draft = image("a");
+        let saved = image("b");
+        let orphan = image("c");
+        let other = image("d");
+        for name in [&draft, &saved, &orphan, &other] {
+            fs::write(dir.join(name), []).unwrap();
+        }
+        fs::write(dir.join("personal.jpg"), []).unwrap();
+        let protected = HashSet::from([draft.clone()]);
+        let used = vec![format!("images/{saved}")];
+        let subset = vec![draft.clone(), saved.clone(), orphan.clone()];
+        assert_eq!(
+            purge_files(&dir, used.clone(), Some(subset), &protected).unwrap(),
+            1
+        );
+        assert!(!dir.join(orphan).exists());
+        assert!(dir.join(other).exists());
+        assert_eq!(purge_files(&dir, used, None, &protected).unwrap(), 1);
+        for name in [draft, saved, "personal.jpg".to_owned()] {
+            assert!(dir.join(&name).exists());
+            fs::remove_file(dir.join(name)).unwrap();
+        }
+        fs::remove_dir(dir).unwrap();
+    }
 }

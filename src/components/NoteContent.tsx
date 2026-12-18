@@ -1,5 +1,5 @@
-import { useEffect, useRef, useState, type MouseEvent, type ReactNode } from "react";
-import { extractImageRefs, resolveImageSrc } from "../lib/images";
+import { useEffect, useMemo, useRef, useState, type MouseEvent } from "react";
+import { useNoteImages } from "../hooks/useNoteImages";
 import { renderMarkdown } from "../lib/markdown";
 import "./ImagePreview.css";
 
@@ -18,25 +18,14 @@ export function NoteContent({
   onToggle,
   onDoubleClick,
 }: NoteContentProps) {
-  const [images, setImages] = useState<Record<string, string>>({});
+  const { refs, images } = useNoteImages(content);
   const [overflow, setOverflow] = useState(false);
   const [preview, setPreview] = useState("");
   const bodyRef = useRef<HTMLDivElement>(null);
-  const refs = extractImageRefs(content);
-
-  useEffect(() => {
-    let cancelled = false;
-    Promise.all(
-      refs.map(async (ref) => [ref, await resolveImageSrc(ref)] as const)
-    ).then((entries) => {
-      if (!cancelled) {
-        setImages(Object.fromEntries(entries));
-      }
-    });
-    return () => {
-      cancelled = true;
-    };
-  }, [content]);
+  const body = useMemo(
+    () => renderMarkdown(content, query, images, setPreview),
+    [content, query, images]
+  );
 
   useEffect(() => {
     const el = bodyRef.current;
@@ -71,7 +60,7 @@ export function NoteContent({
         ref={bodyRef}
         className={`note-content-body ${expanded ? "is-expanded" : "is-collapsed"}`}
       >
-        {renderMarkdown(content, query, images, (src) => setPreview(src)) as ReactNode}
+        {body}
       </div>
       {refs.length > 0 ? (
         <div className="note-thumbs">

@@ -2,6 +2,7 @@ import { invoke } from "@tauri-apps/api/core";
 import Database from "@tauri-apps/plugin-sql";
 import { daysAgo } from "./date";
 import { extractImageRefs, purgeUnusedImages } from "./images";
+import { collectTags } from "./tags";
 import type { Note } from "./types";
 
 type NoteRow = Omit<Note, "tags"> & { tags?: string | string[] | null };
@@ -9,13 +10,15 @@ type TagRow = { tags?: string | string[] | null };
 
 const PAGE_SIZE = 40;
 
-let db: Database | null = null;
+let db: Promise<Database> | undefined;
 
-export async function getDb(): Promise<Database> {
-  if (!db) {
-    const dir = await invoke<string>("get_data_dir");
-    db = await Database.load(`sqlite:${dir}/notes.db`);
-  }
+export function getDb(): Promise<Database> {
+  db ??= invoke<string>("get_data_dir")
+    .then((dir) => Database.load(`sqlite:${dir}/notes.db`))
+    .catch((error) => {
+      db = undefined;
+      throw error;
+    });
   return db;
 }
 
@@ -43,7 +46,7 @@ function mapNote(row: NoteRow): Note {
 }
 
 function like(value: string) {
-  return `%${value.replace(/[%_]/g, "\\$&")}%`;
+  return `%${value.replace(/[%_\\]/g, "\\$&")}%`;
 }
 
 export async function createNote(
@@ -62,126 +65,62 @@ export async function createNote(
   return id;
 }
 
-export async function getRecentNotes(days = 7): Promise<Note[]> {
-  const database = await getDb();
-  const since = daysAgo(days - 1);
-  const result = await database.select<NoteRow[]>(
-    `SELECT * FROM notes
-     WHERE pinned = 1 OR created_at >= $1
-     ORDER BY pinned DESC, created_at DESC`,
-    [since]
-  );
-  return result.map(mapNote);
+export type NoteFilters = { query: string; tag: string; dateKey: string };
+
+function dateRange(dateKey: string) {
+  const [year, month, day] = dateKey.split("-").map(Number);
+  return [new Date(year, month - 1, day).getTime(), new Date(year, month - 1, day + 1).getTime()];
 }
 
-export async function getOlderNotes(
-  before: number,
-  limit = PAGE_SIZE
-): Promise<Note[]> {
+// Use the same ordering for the cursor and the query, even for simultaneous saves.
+export async function getNotePage({ query, tag, dateKey }: NoteFilters, before?: Note) {
   const database = await getDb();
-  const result = await database.select<NoteRow[]>(
-    `SELECT * FROM notes
-     WHERE pinned = 0 AND created_at < $1
-     ORDER BY created_at DESC
-     LIMIT $2`,
-    [before, limit]
-  );
-  return result.map(mapNote);
-}
+  const conditions: string[] = [];
+  const params: unknown[] = [];
+  const bind = (value: unknown) => "$" + params.push(value);
+  const order = "ORDER BY pinned DESC, created_at DESC, id DESC";
+  const recent: NoteRow[] = [];
 
-export { PAGE_SIZE };
-
-export async function getNotesByDate(
-  dateKey: string,
-  query = "",
-  tag = ""
-): Promise<Note[]> {
-  const database = await getDb();
-  const [yearStr, monthStr, dayStr] = dateKey.split("-");
-  const year = parseInt(yearStr, 10);
-  const month = parseInt(monthStr, 10);
-  const day = parseInt(dayStr, 10);
-
-  const start = new Date(year, month - 1, day, 0, 0, 0, 0).getTime();
-  const end = new Date(year, month - 1, day, 23, 59, 59, 999).getTime();
-
-  const q = query.trim();
-  let sql = `SELECT * FROM notes WHERE created_at >= $1 AND created_at <= $2`;
-  const params: unknown[] = [start, end];
-
-  if (q) {
-    params.push(like(q));
-    sql += ` AND (content LIKE $${params.length} ESCAPE '\\' OR tags LIKE $${params.length} ESCAPE '\\')`;
-  }
-
-  if (tag) {
-    params.push(like(tag));
-    sql += ` AND tags LIKE $${params.length} ESCAPE '\\'`;
-  }
-
-  sql += ` ORDER BY pinned DESC, created_at DESC`;
-  const result = await database.select<NoteRow[]>(sql, params);
-  let notes = result.map(mapNote);
-
-  if (tag) {
-    notes = notes.filter((note) =>
-      note.tags.some((item) => item.toLowerCase() === tag.toLowerCase())
-    );
-  }
-
-  return notes;
-}
-
-export async function searchNotes(
-  query = "",
-  tag = "",
-  dateKey = ""
-): Promise<Note[]> {
   if (dateKey) {
-    return getNotesByDate(dateKey, query, tag);
+    const [start, end] = dateRange(dateKey);
+    conditions.push(`created_at >= ${bind(start)} AND created_at < ${bind(end)}`);
   }
-  const database = await getDb();
-  const q = query.trim();
-  if (q && tag) {
-    const result = await database.select<NoteRow[]>(
-      `SELECT * FROM notes
-       WHERE (content LIKE $1 ESCAPE '\\' OR tags LIKE $1 ESCAPE '\\')
-         AND tags LIKE $2 ESCAPE '\\'
-       ORDER BY pinned DESC, created_at DESC
-       LIMIT 200`,
-      [like(q), like(tag)]
-    );
-    return result
-      .map(mapNote)
-      .filter((note) =>
-        note.tags.some((item) => item.toLowerCase() === tag.toLowerCase())
-      );
-  }
-  if (q) {
-    const result = await database.select<NoteRow[]>(
-      `SELECT * FROM notes
-       WHERE content LIKE $1 ESCAPE '\\' OR tags LIKE $1 ESCAPE '\\'
-       ORDER BY pinned DESC, created_at DESC
-       LIMIT 200`,
-      [like(q)]
-    );
-    return result.map(mapNote);
+  if (query.trim()) {
+    const pattern = bind(like(query.trim()));
+    conditions.push(`(content LIKE ${pattern} ESCAPE '\\' OR tags LIKE ${pattern} ESCAPE '\\')`);
   }
   if (tag) {
-    const result = await database.select<NoteRow[]>(
-      `SELECT * FROM notes
-       WHERE tags LIKE $1 ESCAPE '\\'
-       ORDER BY pinned DESC, created_at DESC
-       LIMIT 200`,
-      [like(tag)]
-    );
-    return result
-      .map(mapNote)
-      .filter((note) =>
-        note.tags.some((item) => item.toLowerCase() === tag.toLowerCase())
-      );
+    conditions.push(`EXISTS (
+      SELECT 1 FROM json_each(CASE WHEN json_valid(notes.tags) THEN notes.tags ELSE '[]' END)
+      WHERE type = 'text' AND value = ${bind(tag)} COLLATE NOCASE
+    )`);
   }
-  return getRecentNotes();
+  if (before) {
+    conditions.push(`(pinned, created_at, id) < (${bind(before.pinned)}, ${bind(before.created_at)}, ${bind(before.id)})`);
+  } else if (!conditions.length) {
+    const since = daysAgo(6);
+    const rows = await database.select<NoteRow[]>(
+      `SELECT * FROM notes WHERE pinned = 1 OR created_at >= $1 ${order}`, [since]
+    );
+    // An empty week still needs a first page of history.
+    if (rows.some((row) => !row.pinned)) {
+      const older = await database.select<{ id: string }[]>(
+        "SELECT id FROM notes WHERE pinned = 0 AND created_at < $1 LIMIT 1", [since]
+      );
+      return { notes: rows.map(mapNote), hasMore: older.length > 0 };
+    }
+    recent.push(...rows);
+    conditions.push(`pinned = 0 AND created_at < ${bind(since)}`);
+  }
+
+  const rows = await database.select<NoteRow[]>(
+    `SELECT * FROM notes WHERE ${conditions.join(" AND ")} ${order} LIMIT ${PAGE_SIZE + 1}`,
+    params
+  );
+  return {
+    notes: [...recent, ...rows.slice(0, PAGE_SIZE)].map(mapNote),
+    hasMore: rows.length > PAGE_SIZE,
+  };
 }
 
 export type TimelineItemRow = {
@@ -218,38 +157,23 @@ export async function getDateNoteInfo(
        MAX(created_at) as created_at,
        COUNT(*) as count
      FROM notes
-     WHERE strftime('%Y-%m-%d', created_at / 1000, 'unixepoch', 'localtime') = $1
+     WHERE created_at >= $1 AND created_at < $2
      GROUP BY date_key`,
-    [dateKey]
+    dateRange(dateKey)
   );
   return rows[0] ?? null;
 }
 
 export async function getAllTagNames(): Promise<string[]> {
   const database = await getDb();
-  const rows = await database.select<TagRow[]>("SELECT tags FROM notes");
-  const seen = new Map<string, string>();
-  for (const row of rows) {
-    for (const tag of parseTags(row.tags)) {
-      const key = tag.toLowerCase();
-      if (!seen.has(key)) seen.set(key, tag);
-    }
-  }
-  return Array.from(seen.values()).sort((a, b) => a.localeCompare(b, "zh-CN"));
+  const rows = await database.select<TagRow[]>("SELECT DISTINCT tags FROM notes");
+  return collectTags(rows.map((row) => ({ tags: parseTags(row.tags) })));
 }
 
-export async function getNotes(): Promise<Note[]> {
+export async function deleteNote(note: Note): Promise<void> {
   const database = await getDb();
-  const result = await database.select<NoteRow[]>(
-    "SELECT * FROM notes ORDER BY pinned DESC, created_at DESC"
-  );
-  return result.map(mapNote);
-}
-
-export async function deleteNote(id: string): Promise<void> {
-  const database = await getDb();
-  await database.execute("DELETE FROM notes WHERE id = $1", [id]);
-  await gcImages();
+  await database.execute("DELETE FROM notes WHERE id = $1", [note.id]);
+  void cleanRemovedImages(note.content, "").catch(console.warn);
 }
 
 export async function togglePin(id: string, pinned: boolean): Promise<void> {
@@ -268,29 +192,36 @@ export async function toggleLock(id: string, locked: boolean): Promise<void> {
   ]);
 }
 
-export async function updateNote(
-  id: string,
-  content: string,
-  tags?: string[]
-): Promise<void> {
+export async function updateNote(note: Note, content: string, tags: string[]): Promise<void> {
   const database = await getDb();
-  if (tags) {
-    await database.execute(
-      "UPDATE notes SET content = $1, tags = $2 WHERE id = $3",
-      [content, JSON.stringify(tags), id]
-    );
-    await gcImages();
-    return;
-  }
-  await database.execute("UPDATE notes SET content = $1 WHERE id = $2", [
-    content,
-    id,
-  ]);
-  await gcImages();
+  const result = await database.execute(
+    "UPDATE notes SET content = $1, tags = $2 WHERE id = $3",
+    [content, JSON.stringify(tags), note.id]
+  );
+  if (!result.rowsAffected) throw new Error("笔记已不存在");
+  void cleanRemovedImages(note.content, content).catch(console.warn);
+}
+
+async function cleanRemovedImages(previous: string, next: string) {
+  const remaining = new Set(extractImageRefs(next));
+  const candidates = extractImageRefs(previous)
+    .filter((ref) => !remaining.has(ref) && /^images\/[a-f0-9]{64}\.jpg$/.test(ref))
+    .map((ref) => ref.slice("images/".length));
+  if (!candidates.length) return;
+
+  const database = await getDb();
+  const unused = await database.select<{ name: string }[]>(
+    `SELECT value AS name FROM json_each($1) AS file
+     WHERE NOT EXISTS (SELECT 1 FROM notes WHERE content LIKE '%' || file.value || '%')`,
+    [JSON.stringify(candidates)]
+  );
+  if (unused.length) await purgeUnusedImages([], unused.map((row) => row.name));
 }
 
 export async function gcImages(): Promise<void> {
-  const notes = await getNotes();
-  const used = notes.flatMap((note) => extractImageRefs(note.content));
-  await purgeUnusedImages(used).catch(() => 0);
+  const database = await getDb();
+  const rows = await database.select<{ content: string }[]>(
+    "SELECT content FROM notes WHERE instr(content, '![') > 0"
+  );
+  await purgeUnusedImages([...new Set(rows.flatMap((row) => extractImageRefs(row.content)))]);
 }

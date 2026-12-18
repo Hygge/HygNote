@@ -29,7 +29,7 @@ export function formatDateLabel(timestamp: number): string {
   } else if (date.getFullYear() === today.getFullYear()) {
     return `${date.getMonth() + 1}月${date.getDate()}日`;
   } else {
-    return `${date.getFullYear()}年${date.getMonth() + 1}月`;
+    return `${date.getFullYear()}年${date.getMonth() + 1}月${date.getDate()}日`;
   }
 }
 
@@ -63,11 +63,11 @@ export function groupNotesByDate<T extends { created_at: number }>(
   const grouped = new Map<string, T[]>();
 
   for (const note of notes) {
-    const label = formatDateLabel(note.created_at);
-    if (!grouped.has(label)) {
-      grouped.set(label, []);
+    const key = formatDateKey(note.created_at);
+    if (!grouped.has(key)) {
+      grouped.set(key, []);
     }
-    grouped.get(label)!.push(note);
+    grouped.get(key)!.push(note);
   }
 
   return grouped;

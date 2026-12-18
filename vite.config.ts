@@ -6,7 +6,18 @@ const host = process.env.TAURI_DEV_HOST;
 
 // https://vite.dev/config/
 export default defineConfig({
-  plugins: [react()],
+  plugins: [
+    react(),
+    {
+      name: "system-chinese-fonts",
+      enforce: "pre",
+      transform(css, id) {
+        if (!id.endsWith("/animal-island-ui/dist/index.css")) return;
+        // Keep Nunito and let the WebView use local CJK fonts.
+        return css.replace(/@font-face\s*\{[^}]*font-family:\s*["']?Noto Sans SC["']?\s*;[^}]*\}/gi, "");
+      },
+    },
+  ],
 
   clearScreen: false,
   server: {

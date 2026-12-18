@@ -78,7 +78,7 @@ export function renderMarkdown(
 ): ReactNode {
   const lines = content.split("\n");
   const blocks: ReactNode[] = [];
-  let list: { ordered: boolean; items: string[] } | null = null;
+  let list: { ordered: boolean; start?: number; items: string[] } | null = null;
   let key = 0;
 
   const flushList = () => {
@@ -87,7 +87,11 @@ export function renderMarkdown(
     blocks.push(
       createElement(
         tag,
-        { key: `list-${key++}`, className: list.ordered ? "note-ol" : "note-ul" },
+        {
+          key: `list-${key++}`,
+          className: list.ordered ? "note-ol" : "note-ul",
+          start: list.start,
+        },
         list.items.map((item, index) =>
           createElement("li", { key: index }, parseInline(item, query, images, onImageClick))
         )
@@ -98,7 +102,7 @@ export function renderMarkdown(
 
   for (const line of lines) {
     const unordered = line.match(/^\s*[-*]\s+(.*)$/);
-    const ordered = line.match(/^\s*\d+\.\s+(.*)$/);
+    const ordered = line.match(/^\s*(\d+)\.\s+(.*)$/);
     if (unordered) {
       if (!list || list.ordered) {
         flushList();
@@ -110,9 +114,9 @@ export function renderMarkdown(
     if (ordered) {
       if (!list || !list.ordered) {
         flushList();
-        list = { ordered: true, items: [] };
+        list = { ordered: true, start: Number(ordered[1]), items: [] };
       }
-      list.items.push(ordered[1]);
+      list.items.push(ordered[2]);
       continue;
     }
     flushList();
@@ -154,13 +158,19 @@ export function prefixLines(
   end: number,
   prefix: string
 ) {
-  const lineStart = value.lastIndexOf("\n", Math.max(0, start - 1)) + 1;
-  const lineEnd = value.indexOf("\n", end);
+  const lineStart = value.slice(0, start).lastIndexOf("\n") + 1;
+  const lineEnd = value.indexOf("\n", end > start && value[end - 1] === "\n" ? end - 1 : end);
   const blockEnd = lineEnd === -1 ? value.length : lineEnd;
   const block = value.slice(lineStart, blockEnd);
+  const first = Number(block.match(/^\s*(\d+)\.\s/)?.[1] ?? 1);
   const nextBlock = block
     .split("\n")
-    .map((line) => (line.startsWith(prefix) ? line : `${prefix}${line || "列表项"}`))
+    .map((line, index) => {
+      const indent = line.match(/^\s*/)?.[0] ?? "";
+      const text = line.slice(indent.length).replace(/^(?:\d+\.|[-*])\s+/, "");
+      const marker = prefix === "1. " ? `${first + index}. ` : prefix;
+      return `${indent}${marker}${text || "列表项"}`;
+    })
     .join("\n");
   return {
     value: `${value.slice(0, lineStart)}${nextBlock}${value.slice(blockEnd)}`,
